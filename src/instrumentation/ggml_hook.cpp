@@ -1,10 +1,16 @@
 // src/instrumentation/ggml_hook.cpp
+// RTLD_NEXT needs _GNU_SOURCE with glibc; it must be set before any system header.
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include "ggml_hook.hpp"
+#include "hook_resolve.hpp"
 #include "../utils/config.hpp"
 #include "ggml-impl.h" // for ggml_cgraph, ggml_tensor
 #include "ggml-backend.h" // for ggml_backend_t
 #include "ggml-alloc.h" // for memory allocation functions
 #include <thread>
+#include <cstdio>
 #include <cstring>
 #include <cassert>
 #include <iostream>
@@ -497,6 +503,28 @@ static struct ggml_backend_buffer* (*original_backend_alloc_ctx_tensors)(struct 
 
 static bool hooks_initialized = false;
 
+// What an override returns when the original could not be resolved.
+// On POSIX (LD_PRELOAD / DYLD) a missing original means the real ggml work
+// would be skipped, so report failure instead of pretending it succeeded.
+// Windows keeps its previous behaviour: install_ggml_hooks() resolves nothing
+// there, and the overrides have always returned success.
+[[maybe_unused]] static enum ggml_status missing_original_status() {
+#ifdef _WIN32
+    return GGML_STATUS_SUCCESS;
+#else
+    return GGML_STATUS_FAILED;
+#endif
+}
+
+[[maybe_unused]] static void report_missing_original(const char* name) {
+#ifdef _WIN32
+    printf("[GGML_VIZ] Warning: No original %s function found\n", name);
+#else
+    fprintf(stderr, "[GGML_VIZ] ERROR: original %s could not be resolved; "
+                    "the real ggml call was NOT executed\n", name);
+#endif
+}
+
 // Our intercepted functions - only for shared library builds (not static library or test builds)
 #if !defined(GGML_VIZ_TEST_MODE) && defined(GGML_VIZ_SHARED_BUILD)
 extern "C" {
@@ -534,9 +562,8 @@ extern "C" {
         if (original_backend_graph_compute) {
             result = original_backend_graph_compute(backend, cgraph);
         } else {
-            printf("[GGML_VIZ] Warning: No original ggml_backend_graph_compute function found\n");
-            // For now, just return success to avoid breaking the application
-            result = GGML_STATUS_SUCCESS;
+            report_missing_original("ggml_backend_graph_compute");
+            result = missing_original_status();
         }
         
         if (hook.is_active()) {
@@ -586,8 +613,8 @@ extern "C" {
         if (original_graph_compute) {
             original_graph_compute(ctx, cgraph);
         } else {
-            printf("[GGML_VIZ] Warning: No original ggml_graph_compute function found\n");
-            // Continue without calling original - this allows pure instrumentation mode
+            // void return: nothing to fail with, but never skip silently.
+            report_missing_original("ggml_graph_compute");
         }
         
         if (hook.is_active()) {
@@ -630,8 +657,8 @@ extern "C" {
         if (original_graph_compute_with_ctx) {
             result = original_graph_compute_with_ctx(ctx, cgraph, n_threads);
         } else {
-            printf("[GGML_VIZ] Warning: No original ggml_graph_compute_with_ctx function found\n");
-            // Continue without calling original - this allows pure instrumentation mode
+            report_missing_original("ggml_graph_compute_with_ctx");
+            result = missing_original_status();
         }
         
         if (hook.is_active()) {
@@ -682,8 +709,8 @@ extern "C" {
         if (original_metal_graph_compute) {
             result = original_metal_graph_compute(backend, cgraph);
         } else {
-            printf("[GGML_VIZ] Warning: No original ggml_backend_metal_graph_compute function found\n");
-            // Continue without calling original - this allows pure instrumentation mode
+            report_missing_original("ggml_backend_metal_graph_compute");
+            result = missing_original_status();
         }
         
         if (hook.is_active()) {
@@ -729,7 +756,8 @@ extern "C" {
         if (original_tallocr_alloc) {
             result = original_tallocr_alloc(talloc, tensor);
         } else {
-            printf("[GGML_VIZ] Warning: No original ggml_tallocr_alloc function found\n");
+            report_missing_original("ggml_tallocr_alloc");
+            result = missing_original_status();
         }
         
         return result;
@@ -776,7 +804,7 @@ extern "C" {
         if (original_gallocr_alloc_graph) {
             result = original_gallocr_alloc_graph(galloc, graph);
         } else {
-            printf("[GGML_VIZ] Warning: No original ggml_gallocr_alloc_graph function found\n");
+            report_missing_original("ggml_gallocr_alloc_graph"); // result stays false
         }
         
         return result;
@@ -812,7 +840,7 @@ extern "C" {
         if (original_backend_alloc_ctx_tensors) {
             result = original_backend_alloc_ctx_tensors(ctx, backend);
         } else {
-            printf("[GGML_VIZ] Warning: No original ggml_backend_alloc_ctx_tensors function found\n");
+            report_missing_original("ggml_backend_alloc_ctx_tensors"); // result stays nullptr
         }
         
         return result;
@@ -828,93 +856,52 @@ bool install_ggml_hooks() {
     // overrides the weak symbols. This function just confirms setup.
     
     #ifndef _WIN32
-    // Try to locate original functions for fallback
+    // Resolve the originals. dlsym(RTLD_NEXT, name) is tried first: it searches
+    // the objects loaded after this one, so under LD_PRELOAD it finds the real
+    // ggml symbol instead of our own override. A global lookup
+    // (dlopen(NULL) + dlsym) is kept as a fallback, but it can return our
+    // override under LD_PRELOAD, so every result goes through
+    // hook_resolve::pick_original(), which rejects our own address.
     void* handle = dlopen(NULL, RTLD_LAZY);
-    if (handle) {
-        // Look for the original functions in case they're not weak symbols
-        auto backend_func = reinterpret_cast<enum ggml_status (*)(ggml_backend_t, struct ggml_cgraph*)>
-            (dlsym(handle, "ggml_backend_graph_compute"));
-        auto graph_func = reinterpret_cast<void (*)(struct ggml_context*, struct ggml_cgraph*)>
-            (dlsym(handle, "ggml_graph_compute"));
-        auto graph_with_ctx_func = reinterpret_cast<enum ggml_status (*)(struct ggml_context*, struct ggml_cgraph*, int)>
-            (dlsym(handle, "ggml_graph_compute_with_ctx"));
-        auto metal_func = reinterpret_cast<enum ggml_status (*)(ggml_backend_t, struct ggml_cgraph*)>
-            (dlsym(handle, "ggml_backend_metal_graph_compute"));
-        
-        // Look for memory allocation functions
-        auto tallocr_alloc_func = reinterpret_cast<enum ggml_status (*)(struct ggml_tallocr*, struct ggml_tensor*)>
-            (dlsym(handle, "ggml_tallocr_alloc"));
-        auto gallocr_alloc_graph_func = reinterpret_cast<bool (*)(ggml_gallocr_t, struct ggml_cgraph*)>
-            (dlsym(handle, "ggml_gallocr_alloc_graph"));
-        auto backend_alloc_ctx_tensors_func = reinterpret_cast<struct ggml_backend_buffer* (*)(struct ggml_context*, ggml_backend_t)>
-            (dlsym(handle, "ggml_backend_alloc_ctx_tensors"));
 
-        // Only store if they're different from our overrides (shared library builds only)
 #if !defined(GGML_VIZ_TEST_MODE) && defined(GGML_VIZ_SHARED_BUILD)
-        if (backend_func && backend_func != ggml_backend_graph_compute) {
-            original_backend_graph_compute = backend_func;
-            printf("[GGML_VIZ] Found original ggml_backend_graph_compute\n");
-        }
-        if (graph_func && graph_func != ggml_graph_compute) {
-            original_graph_compute = graph_func;
-            printf("[GGML_VIZ] Found original ggml_graph_compute\n");
-        }
-        if (graph_with_ctx_func && graph_with_ctx_func != ggml_graph_compute_with_ctx) {
-            original_graph_compute_with_ctx = graph_with_ctx_func;
-            printf("[GGML_VIZ] Found original ggml_graph_compute_with_ctx\n");
-        }
-        if (metal_func && metal_func != ggml_backend_metal_graph_compute) {
-            original_metal_graph_compute = metal_func;
-            printf("[GGML_VIZ] Found original ggml_backend_metal_graph_compute\n");
-        }
-        
-        // Store memory allocation function pointers
-        if (tallocr_alloc_func && tallocr_alloc_func != ggml_tallocr_alloc) {
-            original_tallocr_alloc = tallocr_alloc_func;
-            printf("[GGML_VIZ] Found original ggml_tallocr_alloc\n");
-        }
-        if (gallocr_alloc_graph_func && gallocr_alloc_graph_func != ggml_gallocr_alloc_graph) {
-            original_gallocr_alloc_graph = gallocr_alloc_graph_func;
-            printf("[GGML_VIZ] Found original ggml_gallocr_alloc_graph\n");
-        }
-        if (backend_alloc_ctx_tensors_func && backend_alloc_ctx_tensors_func != ggml_backend_alloc_ctx_tensors) {
-            original_backend_alloc_ctx_tensors = backend_alloc_ctx_tensors_func;
-            printf("[GGML_VIZ] Found original ggml_backend_alloc_ctx_tensors\n");
-        }
+    #define GGML_VIZ_SELF(fn) reinterpret_cast<const void*>(&fn)
 #else
-        // In test mode, just store the functions we find
-        if (backend_func) {
-            original_backend_graph_compute = backend_func;
-            printf("[GGML_VIZ] Found ggml_backend_graph_compute (test mode)\n");
-        }
-        if (graph_func) {
-            original_graph_compute = graph_func;
-            printf("[GGML_VIZ] Found ggml_graph_compute (test mode)\n");
-        }
-        if (graph_with_ctx_func) {
-            original_graph_compute_with_ctx = graph_with_ctx_func;
-            printf("[GGML_VIZ] Found ggml_graph_compute_with_ctx (test mode)\n");
-        }
-        if (metal_func) {
-            original_metal_graph_compute = metal_func;
-            printf("[GGML_VIZ] Found ggml_backend_metal_graph_compute (test mode)\n");
-        }
-        
-        // Store memory allocation functions in test mode too
-        if (tallocr_alloc_func) {
-            original_tallocr_alloc = tallocr_alloc_func;
-            printf("[GGML_VIZ] Found ggml_tallocr_alloc (test mode)\n");
-        }
-        if (gallocr_alloc_graph_func) {
-            original_gallocr_alloc_graph = gallocr_alloc_graph_func;
-            printf("[GGML_VIZ] Found ggml_gallocr_alloc_graph (test mode)\n");
-        }
-        if (backend_alloc_ctx_tensors_func) {
-            original_backend_alloc_ctx_tensors = backend_alloc_ctx_tensors_func;
-            printf("[GGML_VIZ] Found ggml_backend_alloc_ctx_tensors (test mode)\n");
-        }
+    // No overrides are compiled in, so nothing can resolve to ourselves.
+    #define GGML_VIZ_SELF(fn) static_cast<const void*>(nullptr)
 #endif
-        
+
+    auto resolve = [handle](const char* name, const void* self) -> void* {
+        const void* next = dlsym(RTLD_NEXT, name);
+        const void* global = handle ? dlsym(handle, name) : nullptr;
+        return const_cast<void*>(hook_resolve::pick_original({next, global}, self));
+    };
+
+    #define GGML_VIZ_RESOLVE(ptr, fn)                                              \
+        do {                                                                       \
+            void* found_ = resolve(#fn, GGML_VIZ_SELF(fn));                        \
+            if (found_) {                                                          \
+                ptr = reinterpret_cast<decltype(ptr)>(found_);                     \
+                printf("[GGML_VIZ] Found original " #fn "\n");                     \
+            } else {                                                               \
+                ptr = nullptr;                                                     \
+            }                                                                      \
+        } while (0)
+
+    GGML_VIZ_RESOLVE(original_backend_graph_compute, ggml_backend_graph_compute);
+    GGML_VIZ_RESOLVE(original_graph_compute, ggml_graph_compute);
+    GGML_VIZ_RESOLVE(original_graph_compute_with_ctx, ggml_graph_compute_with_ctx);
+    GGML_VIZ_RESOLVE(original_metal_graph_compute, ggml_backend_metal_graph_compute);
+
+    // Memory allocation functions
+    GGML_VIZ_RESOLVE(original_tallocr_alloc, ggml_tallocr_alloc);
+    GGML_VIZ_RESOLVE(original_gallocr_alloc_graph, ggml_gallocr_alloc_graph);
+    GGML_VIZ_RESOLVE(original_backend_alloc_ctx_tensors, ggml_backend_alloc_ctx_tensors);
+
+    #undef GGML_VIZ_RESOLVE
+    #undef GGML_VIZ_SELF
+
+    if (handle) {
         dlclose(handle);
     }
     #endif
