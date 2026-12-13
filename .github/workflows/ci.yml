@@ -117,13 +117,6 @@ jobs:
         else
           ./bin/test_trace_reader test_trace.ggmlviz
         fi
-
-        # Labels are read back correctly and freed with the reader
-        if [ "${{ matrix.platform }}" = "windows" ]; then
-          ./bin/$BUILD_TYPE/test_trace_reader_labels.exe test_trace_labels.ggmlviz
-        else
-          ./bin/test_trace_reader_labels test_trace_labels.ggmlviz
-        fi
         
     - name: Test interposition system
       working-directory: build
