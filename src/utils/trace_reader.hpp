@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 #include <memory>
+#include <deque>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -69,6 +70,8 @@ private:
     bool valid_ = false;
     TraceHeader header_;
     std::vector<Event> events_;
+    // Owns the label text events_ point at (a deque never moves its elements, so pointers stay valid).
+    std::deque<std::string> labels_;
     
     // Cached memory analysis state
     mutable bool memory_stats_dirty_ = true;
