@@ -111,7 +111,8 @@ int main() {
     std::cout << "Events recorded: " << ggml_viz::GGMLHook::instance().event_count() << "\n";
     std::cout << "Trace file: test_trace.ggmlviz\n";
     
-    // Debug: Check if file actually exists and has content
+    // Check the trace file exists and has content; a failure makes the test exit non-zero.
+    bool failed = false;
     FILE* check_file = fopen("test_trace.ggmlviz", "rb");
     if (check_file) {
         fseek(check_file, 0, SEEK_END);
@@ -122,9 +123,11 @@ int main() {
             std::cout << "✅ Trace file successfully created and contains data\n";
         } else {
             std::cout << "❌ Trace file exists but is empty\n";
+            failed = true;
         }
     } else {
         std::cout << "❌ Trace file does not exist\n";
+        failed = true;
     }
 
     ggml_graph_dump_dot(gf, NULL, "test_graph.dot");
@@ -133,5 +136,5 @@ int main() {
     ggml_free(ctx);
     free(mem_buffer);
 
-    return 0;
+    return failed ? 1 : 0;
 }

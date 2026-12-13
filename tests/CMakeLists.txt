@@ -56,6 +56,20 @@ target_link_libraries(test_trace_reader
 add_test(NAME trace_reader_basic
          COMMAND test_trace_reader ${CMAKE_CURRENT_SOURCE_DIR}/assets/test_trace.ggmlviz)
 
+# test_trace_reader_labels: labels read back correctly and are freed with the reader
+add_executable(test_trace_reader_labels
+    test_trace_reader_labels.cpp
+)
+
+target_link_libraries(test_trace_reader_labels
+    PRIVATE
+      ggml_utils
+      Threads::Threads
+)
+
+add_test(NAME trace_reader_labels
+         COMMAND test_trace_reader_labels ${CMAKE_CURRENT_BINARY_DIR}/test_trace_labels.ggmlviz)
+
 # test_logger
 add_executable(test_logger
     test_logger.cpp

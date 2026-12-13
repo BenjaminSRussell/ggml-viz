@@ -5,6 +5,7 @@
 #include <unordered_map>
 #include <cstring>
 #include <cstdlib>
+#include <utility>
 
 namespace ggml_viz {
 
@@ -56,6 +57,7 @@ TraceReader::~TraceReader() {
 
 bool TraceReader::load_events() {
     events_.clear();
+    labels_.clear();
 
     while (!feof(file_)) {
         Event event;
@@ -72,12 +74,11 @@ bool TraceReader::load_events() {
             uint32_t label_len;
             if (fread(&label_len, sizeof(label_len), 1, file_) != 1) break;
 
-            // TODO: Implement string pool for labels
-            std::vector<char> label_buf(label_len + 1);
-            if (fread(label_buf.data(), 1, label_len, file_) != label_len) break;
-            label_buf[label_len] = '\0';
+            std::string label(label_len, '\0');
+            if (label_len && fread(&label[0], 1, label_len, file_) != label_len) break;
 
-            event.label = strdup(label_buf.data()); // TODO: Use a string pool instead of strdup to manage string lifetime properly
+            labels_.push_back(std::move(label));  // owned by the reader, freed with it
+            event.label = labels_.back().c_str();
         } else {
             event.label = nullptr;
         }
