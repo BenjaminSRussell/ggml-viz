@@ -85,3 +85,17 @@ target_link_libraries(test_config
 add_test(NAME config_basic
          COMMAND test_config)
 
+
+# test_hook_resolve: pure check that a dlsym result is a usable original
+# (rejects our own LD_PRELOAD override). Header-only, no ggml needed.
+add_executable(test_hook_resolve
+    test_hook_resolve.cpp
+)
+
+target_include_directories(test_hook_resolve
+    PRIVATE
+      ${CMAKE_SOURCE_DIR}/src/instrumentation
+)
+
+add_test(NAME hook_resolve_basic
+         COMMAND test_hook_resolve)
